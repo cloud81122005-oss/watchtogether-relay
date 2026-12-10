@@ -1,15 +1,12 @@
 {
-  "name": "watchtogether-render-server",
-  "version": "4.0.0",
-  "description": "WatchTogether Real-Time Sync, Friend Requests, DM, Local Movie Relay & Voice Server for Render.com",
+  "name": "watchtogether-render-relay",
+  "version": "6.4.0",
+  "description": "WatchTogether v6.4 Authoritative Sync & Low-Latency Relay Server",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"
   },
   "dependencies": {
     "ws": "^8.18.0"
-  },
-  "engines": {
-    "node": ">=18.0.0"
   }
 }
