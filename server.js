@@ -3,10 +3,9 @@ const { WebSocketServer, WebSocket } = require("ws");
 
 const PORT = process.env.PORT || 10000;
 
-// In-memory authoritative state (fast, zero-latency, zero DB errors)
-const users = new Map();          // userCode -> { ws, userId, userCode, displayName, initials, colorHex, activeRoomCode, activeRoomName }
-const offlineInbox = new Map();   // userCode -> Array<object> (queues Friend Requests, DMs, Invites if user is offline!)
-const rooms = new Map();          // roomCode -> { roomCode, name, hostId, hostCode, roomMode, blockRecording, video: { youtubeVideoId, title, positionSec, isPlaying, isLocalFile, updatedAt }, seats: Map<seatNum, seatObj>, clients: Set<ws> }
+const users = new Map();
+const offlineInbox = new Map();
+const rooms = new Map();
 
 function sendJson(ws, obj) {
   if (ws && ws.readyState === WebSocket.OPEN) {
@@ -22,7 +21,6 @@ function deliverToUser(targetCode, payloadObj) {
     sendJson(target.ws, payloadObj);
     return true;
   }
-  // Queue for offline delivery (max 50 messages per user)
   if (!offlineInbox.has(code)) offlineInbox.set(code, []);
   const q = offlineInbox.get(code);
   q.push(payloadObj);
@@ -30,24 +28,60 @@ function deliverToUser(targetCode, payloadObj) {
   return false;
 }
 
+function projectedPositionMs(pb, nowMs) {
+  if (pb.playbackState !== "PLAYING" || !pb.serverTimestampMs) {
+    return Math.max(0, Math.round(pb.positionMs || 0));
+  }
+  const anchor = pb.scheduledExecutionTimestampMs > 0 ? pb.scheduledExecutionTimestampMs : pb.serverTimestampMs;
+  const elapsed = Math.max(0, nowMs - anchor);
+  return Math.max(0, Math.round(pb.positionMs + elapsed * (pb.playbackRate || 1.0)));
+}
+
+function serializeSnapshot(room, nowMs = Date.now()) {
+  const pb = room.playback;
+  return {
+    type: "sync_snapshot",
+    roomId: room.roomCode,
+    roomCode: room.roomCode,
+    mediaId: pb.mediaId || "",
+    mediaType: pb.mediaType || "YOUTUBE",
+    contentHash: pb.contentHash || "",
+    fileSizeBytes: pb.fileSizeBytes || 0,
+    durationMs: pb.durationMs || 0,
+    playbackState: pb.playbackState || "IDLE",
+    positionMs: projectedPositionMs(pb, nowMs),
+    playbackRate: pb.playbackRate || 1.0,
+    sequenceNumber: pb.sequenceNumber || 0,
+    hostId: room.hostId,
+    hostEpoch: pb.hostEpoch || 1,
+    serverTimestampMs: nowMs,
+    scheduledExecutionTimestampMs: pb.scheduledExecutionTimestampMs || nowMs
+  };
+}
+
 function serializeRoom(room) {
+  const nowMs = Date.now();
   const seatsArr = [];
   for (let i = 1; i <= 12; i++) {
     const s = room.seats.get(i);
     if (s) seatsArr.push(s);
   }
+  const livePosMs = projectedPositionMs(room.playback, nowMs);
   return {
     type: "room_state_sync",
     roomCode: room.roomCode,
     roomName: room.name,
     hostId: room.hostId,
+    hostEpoch: room.playback.hostEpoch,
+    sequenceNumber: room.playback.sequenceNumber,
     roomMode: room.roomMode,
     blockRecording: !!room.blockRecording,
-    youtubeVideoId: room.video.youtubeVideoId || "",
-    videoTitle: room.video.title || "Watch Party",
-    positionSec: room.video.positionSec || 0,
-    isPlaying: !!room.video.isPlaying,
-    isLocalFile: !!room.video.isLocalFile,
+    youtubeVideoId: room.playback.mediaType === "YOUTUBE" ? room.playback.mediaId : "",
+    videoTitle: room.videoTitle || "Watch Party",
+    positionSec: livePosMs / 1000.0,
+    isPlaying: room.playback.playbackState === "PLAYING",
+    isLocalFile: room.playback.mediaType !== "YOUTUBE",
+    contentHash: room.playback.contentHash || "",
     seats: seatsArr
   };
 }
@@ -69,13 +103,22 @@ function broadcastBinaryRoom(room, buffer, excludeWs = null) {
   }
 }
 
+function scheduleRoomCleanup(room) {
+  if (room.cleanupTimer) clearTimeout(room.cleanupTimer);
+  room.cleanupTimer = setTimeout(() => {
+    if (room.clients.size === 0) {
+      rooms.delete(room.roomCode);
+    }
+  }, 30000);
+}
+
 const server = http.createServer((req, res) => {
   res.setHeader("Access-Control-Allow-Origin", "*");
   if (req.url === "/health" || req.url === "/") {
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({
       status: "ok",
-      service: "WatchTogether Render Relay v4.0",
+      service: "WatchTogether Render Relay v6.4 (Authoritative Sync)",
       onlineUsers: users.size,
       activeRooms: rooms.size,
       uptimeSec: Math.floor(process.uptime())
@@ -90,7 +133,7 @@ const server = http.createServer((req, res) => {
         name: r.name,
         hostId: r.hostId,
         roomMode: r.roomMode,
-        occupantCount: r.seats.size
+        occupantCount: Math.max(1, r.seats.size)
       });
     }
     res.writeHead(200, { "Content-Type": "application/json" });
@@ -112,7 +155,6 @@ wss.on("connection", (ws) => {
   ws.on("pong", () => { ws.isAlive = true; });
 
   ws.on("message", (raw, isBinary) => {
-    // Binary frames = ultra-low-latency Local Movie chunks or 16kHz PCM Voice frames
     if (isBinary) {
       if (ws.roomCode && rooms.has(ws.roomCode)) {
         broadcastBinaryRoom(rooms.get(ws.roomCode), raw, ws);
@@ -128,8 +170,20 @@ wss.on("connection", (ws) => {
     }
 
     const type = msg.type;
+    const t1 = Date.now();
 
-    // 1. Register user online & flush any queued offline Friend Requests / DMs / Invites
+    // 0. NTP Clock Sync Ping/Pong
+    if (type === "clock_ping") {
+      sendJson(ws, {
+        type: "clock_pong",
+        t0: Number(msg.clientSendMs || 0),
+        t1,
+        t2: Date.now()
+      });
+      return;
+    }
+
+    // 1. Register user
     if (type === "register_user") {
       const code = String(msg.userCode || "").trim().toUpperCase();
       if (!code) return;
@@ -141,9 +195,7 @@ wss.on("connection", (ws) => {
         userCode: code,
         displayName: msg.displayName || "User",
         initials: msg.initials || "WT",
-        colorHex: msg.colorHex || 0xFF38BDF8,
-        activeRoomCode: ws.roomCode || null,
-        activeRoomName: null
+        colorHex: msg.colorHex || 0xFF38BDF8
       });
       sendJson(ws, { type: "registered", userCode: code, onlineUsers: users.size });
       const queued = offlineInbox.get(code);
@@ -154,7 +206,7 @@ wss.on("connection", (ws) => {
       return;
     }
 
-    // 2. Friend Request / Accept / Decline / DM / Room Invite / Presence
+    // 2. Social / DMs / Invites / WebRTC Signaling Relay
     if (
       type === "friend_request" ||
       type === "friend_accepted" ||
@@ -169,30 +221,55 @@ wss.on("connection", (ws) => {
       return;
     }
 
-    // 3. Create or Host a Room
+    if (type === "webrtc_offer" || type === "webrtc_answer" || type === "webrtc_ice") {
+      const room = rooms.get(String(msg.roomCode || ws.roomCode || "").trim().toUpperCase());
+      if (!room) return;
+      broadcastRoom(room, msg, ws);
+      return;
+    }
+
+    // 3. Create Room (or Reclaim Room on Host Reconnect)
     if (type === "create_room") {
       const code = String(msg.roomCode || "").trim().toUpperCase();
       if (!code) return;
       if (ws.roomCode && rooms.has(ws.roomCode)) {
         rooms.get(ws.roomCode).clients.delete(ws);
       }
+      const existing = rooms.get(code);
+      if (existing && existing.hostId === (msg.hostId || ws.userId)) {
+        if (existing.cleanupTimer) clearTimeout(existing.cleanupTimer);
+        existing.clients.add(ws);
+        ws.roomCode = code;
+        sendJson(ws, serializeRoom(existing));
+        sendJson(ws, serializeSnapshot(existing));
+        return;
+      }
+      const now = Date.now();
       const room = {
         roomCode: code,
         name: msg.roomName || `Room ${code}`,
         hostId: msg.hostId || ws.userId,
         hostCode: ws.userCode,
-        roomMode: msg.roomMode || "VOICE_AND_MOVIE",
+        roomMode: msg.roomMode || "VOICE_AND_MOVIE|10",
         blockRecording: !!msg.blockRecording,
-        video: {
-          youtubeVideoId: msg.youtubeVideoId || "",
-          title: msg.videoTitle || "Watch Party",
-          positionSec: msg.positionSec || 0,
-          isPlaying: !!msg.isPlaying,
-          isLocalFile: false,
-          updatedAt: Date.now()
+        videoTitle: msg.videoTitle || "Watch Party",
+        playback: {
+          mediaId: msg.youtubeVideoId || "",
+          mediaType: msg.isLocalFile ? "LOCAL_SHARED" : "YOUTUBE",
+          contentHash: "",
+          fileSizeBytes: 0,
+          durationMs: 0,
+          playbackState: msg.isPlaying ? "PLAYING" : "IDLE",
+          positionMs: Math.round((msg.positionSec || 0) * 1000),
+          playbackRate: 1.0,
+          sequenceNumber: 1,
+          hostEpoch: 1,
+          serverTimestampMs: now,
+          scheduledExecutionTimestampMs: now
         },
         seats: new Map(),
-        clients: new Set([ws])
+        clients: new Set([ws]),
+        cleanupTimer: null
       };
       room.seats.set(1, {
         seatNumber: 1,
@@ -208,10 +285,11 @@ wss.on("connection", (ws) => {
       rooms.set(code, room);
       ws.roomCode = code;
       sendJson(ws, serializeRoom(room));
+      sendJson(ws, serializeSnapshot(room, now));
       return;
     }
 
-    // 4. Join an Existing Room by Room ID (Authoritative — returns error if room does not exist!)
+    // 4. Join Room (Late Joiner receives live projected snapshot!)
     if (type === "join_room") {
       const code = String(msg.roomCode || "").trim().toUpperCase();
       const room = rooms.get(code);
@@ -219,13 +297,13 @@ wss.on("connection", (ws) => {
         sendJson(ws, { type: "room_error", roomCode: code, message: `Room ${code} not found. Ask Host to create the room first.` });
         return;
       }
+      if (room.cleanupTimer) clearTimeout(room.cleanupTimer);
       if (ws.roomCode && rooms.has(ws.roomCode)) {
         rooms.get(ws.roomCode).clients.delete(ws);
       }
       room.clients.add(ws);
       ws.roomCode = code;
 
-      // Auto-assign first free seat (2..12) unless already seated
       let existingSeatNum = null;
       for (const [sn, s] of room.seats.entries()) {
         if (s.userId === msg.userId) { existingSeatNum = sn; break; }
@@ -249,41 +327,117 @@ wss.on("connection", (ws) => {
           }
         }
       }
-      // Broadcast authoritative room state to EVERYONE (Host + Guest) immediately!
       broadcastRoom(room, serializeRoom(room));
+      sendJson(ws, serializeSnapshot(room));
       return;
     }
 
-    // 5. Video Sync (YouTube Play/Pause/Seek/Change)
+    // 5. Authoritative Playback Commands (v6.4)
+    if (type === "playback_command") {
+      const code = String(msg.roomCode || msg.roomId || ws.roomCode || "").trim().toUpperCase();
+      const room = rooms.get(code);
+      if (!room) return;
+      const cmd = String(msg.command || "").toUpperCase();
+      const now = Date.now();
+      const pb = room.playback;
+
+      if (cmd === "SYNC_REQUEST" || cmd === "MEDIA_READY") {
+        sendJson(ws, serializeSnapshot(room, now));
+        return;
+      }
+      if (cmd === "MEDIA_ERROR") {
+        broadcastRoom(room, { type: "chat_msg", roomCode: code, senderName: "Sync", text: `Media error reported by ${ws.userCode || "member"}` });
+        return;
+      }
+
+      // Host-only authority validation
+      const senderUid = msg.senderUserId || ws.userId;
+      if (senderUid !== room.hostId) {
+        sendJson(ws, { type: "sync_rejected", reason: "Unauthorized: only Host controls playback" });
+        return;
+      }
+      const reqEpoch = Number(msg.hostEpoch || pb.hostEpoch);
+      if (reqEpoch < pb.hostEpoch) {
+        sendJson(ws, { type: "sync_rejected", reason: "Stale host epoch" });
+        return;
+      }
+      if (cmd === "HOST_TRANSFER" && msg.newHostId) {
+        room.hostId = String(msg.newHostId);
+        pb.hostEpoch += 1;
+        pb.sequenceNumber += 1;
+        pb.serverTimestampMs = now;
+        broadcastRoom(room, serializeRoom(room));
+        broadcastRoom(room, serializeSnapshot(room, now));
+        return;
+      }
+
+      if (cmd === "LOAD_MEDIA" || cmd === "CHANGE_VIDEO") {
+        pb.mediaId = String(msg.mediaId || "");
+        pb.mediaType = String(msg.mediaType || "YOUTUBE");
+        pb.contentHash = String(msg.contentHash || "");
+        pb.fileSizeBytes = Number(msg.fileSizeBytes || 0);
+        pb.durationMs = Number(msg.durationMs || 0);
+        if (msg.videoTitle) room.videoTitle = String(msg.videoTitle);
+        pb.positionMs = Number(msg.positionMs || 0);
+        pb.playbackState = msg.playbackState || "PAUSED";
+      } else if (cmd === "PLAY" || cmd === "RESUME") {
+        pb.positionMs = Number(msg.positionMs ?? projectedPositionMs(pb, now));
+        pb.playbackState = "PLAYING";
+      } else if (cmd === "PAUSE") {
+        pb.positionMs = Number(msg.positionMs ?? projectedPositionMs(pb, now));
+        pb.playbackState = "PAUSED";
+      } else if (cmd === "SEEK") {
+        pb.positionMs = Math.max(0, Number(msg.positionMs || 0));
+      } else if (cmd === "HEARTBEAT") {
+        if (typeof msg.positionMs === "number") pb.positionMs = msg.positionMs;
+      }
+
+      pb.playbackRate = Number(msg.playbackRate || 1.0);
+      pb.sequenceNumber += 1;
+      pb.serverTimestampMs = now;
+      pb.scheduledExecutionTimestampMs = (cmd === "PLAY" || cmd === "RESUME" || cmd === "SEEK") ? now + 200 : now;
+
+      broadcastRoom(room, serializeSnapshot(room, now));
+      return;
+    }
+
+    // 6. Legacy video_sync (backwards compatible)
     if (type === "video_sync") {
       const room = rooms.get(String(msg.roomCode || ws.roomCode || "").trim().toUpperCase());
       if (!room) return;
-      room.video = {
-        youtubeVideoId: msg.youtubeVideoId || room.video.youtubeVideoId,
-        title: msg.videoTitle || room.video.title,
-        positionSec: typeof msg.positionSec === "number" ? msg.positionSec : room.video.positionSec,
-        isPlaying: typeof msg.isPlaying === "boolean" ? msg.isPlaying : room.video.isPlaying,
-        isLocalFile: !!msg.isLocalFile,
-        updatedAt: Date.now()
-      };
-      broadcastRoom(room, { type: "video_sync", ...room.video, roomCode: room.roomCode }, ws);
+      if (ws.userId && room.hostId && ws.userId !== room.hostId) return;
+      const now = Date.now();
+      room.playback.mediaId = msg.youtubeVideoId || room.playback.mediaId;
+      room.playback.mediaType = msg.isLocalFile ? "LOCAL_STREAM" : "YOUTUBE";
+      room.playback.positionMs = Math.round((typeof msg.positionSec === "number" ? msg.positionSec : room.playback.positionMs / 1000) * 1000);
+      room.playback.playbackState = msg.isPlaying ? "PLAYING" : "PAUSED";
+      room.playback.sequenceNumber += 1;
+      room.playback.serverTimestampMs = now;
+      room.playback.scheduledExecutionTimestampMs = now + 180;
+      if (msg.videoTitle) room.videoTitle = msg.videoTitle;
+      broadcastRoom(room, {
+        type: "video_sync",
+        roomCode: room.roomCode,
+        youtubeVideoId: room.playback.mediaId,
+        videoTitle: room.videoTitle,
+        positionSec: room.playback.positionMs / 1000.0,
+        isPlaying: room.playback.playbackState === "PLAYING",
+        isLocalFile: room.playback.mediaType !== "YOUTUBE"
+      }, ws);
+      broadcastRoom(room, serializeSnapshot(room, now));
       return;
     }
 
-    // 6. Seat Update (Sit, Leave, Lock, Self-Mute)
+    // 7. Seat Update
     if (type === "seat_update") {
       const room = rooms.get(String(msg.roomCode || ws.roomCode || "").trim().toUpperCase());
       if (!room) return;
       const sn = Number(msg.seatNumber);
       if (sn >= 1 && sn <= 12) {
         if (!msg.userId) {
-          if (msg.isLocked) {
-            room.seats.set(sn, { seatNumber: sn, userId: null, isLocked: true });
-          } else {
-            room.seats.delete(sn);
-          }
+          if (msg.isLocked) room.seats.set(sn, { seatNumber: sn, userId: null, isLocked: true });
+          else room.seats.delete(sn);
         } else {
-          // Remove user from any previous seat
           for (const [k, v] of room.seats.entries()) {
             if (v.userId === msg.userId && k !== sn) room.seats.delete(k);
           }
@@ -304,7 +458,7 @@ wss.on("connection", (ws) => {
       return;
     }
 
-    // 7. Host Moderation (Remote MUTE / UNMUTE / KICK)
+    // 8. Host Moderation
     if (type === "host_moderation") {
       const room = rooms.get(String(msg.roomCode || ws.roomCode || "").trim().toUpperCase());
       if (!room) return;
@@ -322,7 +476,7 @@ wss.on("connection", (ws) => {
       return;
     }
 
-    // 8. Live Room Chat & Emoji Bursts
+    // 9. Chat & Emoji Bursts
     if (type === "chat_msg" || type === "emoji_burst") {
       const room = rooms.get(String(msg.roomCode || ws.roomCode || "").trim().toUpperCase());
       if (!room) return;
@@ -330,7 +484,7 @@ wss.on("connection", (ws) => {
       return;
     }
 
-    // 9. Leave Room
+    // 10. Leave Room
     if (type === "leave_room") {
       if (ws.roomCode && rooms.has(ws.roomCode)) {
         const room = rooms.get(ws.roomCode);
@@ -338,7 +492,7 @@ wss.on("connection", (ws) => {
         for (const [sn, s] of room.seats.entries()) {
           if (s.userId === ws.userId) room.seats.delete(sn);
         }
-        if (room.clients.size === 0) rooms.delete(ws.roomCode);
+        if (room.clients.size === 0) scheduleRoomCleanup(room);
         else broadcastRoom(room, serializeRoom(room));
       }
       ws.roomCode = null;
@@ -354,15 +508,14 @@ wss.on("connection", (ws) => {
       const room = rooms.get(ws.roomCode);
       room.clients.delete(ws);
       for (const [sn, s] of room.seats.entries()) {
-        if (s.userId === ws.userId) room.seats.delete(sn);
+        if (s.userId === ws.userId && !s.isHost) room.seats.delete(sn);
       }
-      if (room.clients.size === 0) rooms.delete(ws.roomCode);
+      if (room.clients.size === 0) scheduleRoomCleanup(room);
       else broadcastRoom(room, serializeRoom(room));
     }
   });
 });
 
-// Keepalive ping every 25s (prevents Render idle disconnect)
 setInterval(() => {
   wss.clients.forEach((ws) => {
     if (!ws.isAlive) return ws.terminate();
@@ -372,5 +525,5 @@ setInterval(() => {
 }, 25000);
 
 server.listen(PORT, () => {
-  console.log(`WatchTogether Render Relay v4.0 running on port ${PORT}`);
+  console.log(`WatchTogether Render Relay v6.4 running on port ${PORT}`);
 });
