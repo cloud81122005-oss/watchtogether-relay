@@ -118,7 +118,7 @@ const server = http.createServer((req, res) => {
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({
       status: "ok",
-      service: "WatchTogether Render Relay v6.4 (Authoritative Sync)",
+      service: "WatchTogether Render Relay v6.5 (Sync + Spatial Reactions)",
       onlineUsers: users.size,
       activeRooms: rooms.size,
       uptimeSec: Math.floor(process.uptime())
@@ -476,7 +476,38 @@ wss.on("connection", (ws) => {
       return;
     }
 
-    // 9. Chat & Emoji Bursts
+    // 9. Chat, Legacy Emoji Bursts & Individual Avatar Reactions (REACTION_SENT / REACTION_EXPIRED)
+    if (type === "REACTION_SENT") {
+      const code = String(msg.room_id || msg.roomCode || ws.roomCode || "").trim().toUpperCase();
+      const room = rooms.get(code);
+      if (!room) return;
+      const senderUserId = String(msg.sender_user_id || ws.userId || "").trim();
+      const emoji = String(msg.emoji || "").trim();
+      if (!senderUserId || !emoji) return;
+      const reactionId = String(msg.reaction_id || `${senderUserId}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`);
+      const payload = {
+        type: "REACTION_SENT",
+        room_id: code,
+        roomCode: code,
+        sender_user_id: senderUserId,
+        emoji,
+        reaction_id: reactionId,
+        server_timestamp: Date.now()
+      };
+      broadcastRoom(room, payload, ws);
+      return;
+    }
+
+    if (type === "REACTION_EXPIRED") {
+      const code = String(msg.room_id || msg.roomCode || ws.roomCode || "").trim().toUpperCase();
+      const room = rooms.get(code);
+      if (!room) return;
+      if (msg.reaction_id) {
+        broadcastRoom(room, { type: "REACTION_EXPIRED", room_id: code, reaction_id: String(msg.reaction_id) }, ws);
+      }
+      return;
+    }
+
     if (type === "chat_msg" || type === "emoji_burst") {
       const room = rooms.get(String(msg.roomCode || ws.roomCode || "").trim().toUpperCase());
       if (!room) return;
@@ -525,5 +556,5 @@ setInterval(() => {
 }, 25000);
 
 server.listen(PORT, () => {
-  console.log(`WatchTogether Render Relay v6.4 running on port ${PORT}`);
+  console.log(`WatchTogether Render Relay v6.5 running on port ${PORT}`);
 });
